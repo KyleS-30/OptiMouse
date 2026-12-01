@@ -18,17 +18,15 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     @Published var isConnected = false
     @Published var isLifted = false
     @Published var sensitivity: Double = 2.5
+    @Published var computerIP: String = "10.140.93.70"
     @Published var statusText = "Starting camera..."
 
-    private let computerIP = "10.0.4.30"
     private let port: UInt16 = 5005
     private var connection: NWConnection?
-
     private let captureSession = AVCaptureSession()
     private let videoQueue = DispatchQueue(label: "optimouse.video.queue")
     private var previousPixelBuffer: CVPixelBuffer?
     private let motionManager = CMMotionManager()
-    private var latestZAccel: Double = -1.0
 
     override init() {
         super.init()
@@ -37,13 +35,22 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         setupCamera()
     }
 
+    func reconnectUDP() {
+        connection?.cancel()
+        setupUDP()
+    }
+
     private func setupUDP() {
-        let host = NWEndpoint.Host(computerIP)
+        let trimmedIP = computerIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = NWEndpoint.Host(trimmedIP)
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
         let conn = NWConnection(host: host, port: nwPort, using: .udp)
         conn.stateUpdateHandler = { [weak self] state in
             DispatchQueue.main.async {
                 self?.isConnected = (state == .ready)
+                if state == .ready {
+                    self?.statusText = "Tracking -> \(trimmedIP):\(self?.port ?? 5005)"
+                }
             }
         }
         conn.start(queue: .global(qos: .userInteractive))
@@ -65,7 +72,6 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                 pow(m.gravity.y + m.userAcceleration.y, 2) +
                 pow(m.gravity.z + m.userAcceleration.z, 2)
             )
-            self.latestZAccel = m.gravity.z
             let liftedNow = abs(totalG - 1.0) > 0.35 || m.gravity.z > -0.75
             if self.isLifted != liftedNow {
                 self.isLifted = liftedNow
@@ -88,6 +94,7 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                 DispatchQueue.main.async { self.statusText = "Camera unavailable" }
                 return
             }
+
             self.captureSession.addInput(input)
 
             try? camera.lockForConfiguration()
@@ -105,9 +112,9 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             if self.captureSession.canAddOutput(output) {
                 self.captureSession.addOutput(output)
             }
+
             self.captureSession.commitConfiguration()
             self.captureSession.startRunning()
-
             DispatchQueue.main.async {
                 self.statusText = "Tracking -> \(self.computerIP):\(self.port)"
             }
@@ -206,7 +213,23 @@ struct ContentView: View {
                 }
                 .frame(height: geo.size.height * 0.58)
 
-                VStack(spacing: 10) {
+                VStack(spacing: 8) {
+                    HStack {
+                        Text("PC IP:")
+                            .font(.caption.bold())
+                            .foregroundColor(.gray)
+                        TextField("10.140.93.70", text: $tracker.computerIP)
+                            .textFieldStyle(.roundedBorder)
+                            .keyboardType(.decimalPad)
+                            .font(.footnote.monospaced())
+                        Button("Set") {
+                            tracker.reconnectUDP()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .font(.caption.bold())
+                    }
+                    .padding(.horizontal)
+
                     Text(tracker.isLifted ? "PAUSED (PHONE LIFTED)" : tracker.statusText)
                         .font(.footnote.monospaced())
                         .foregroundColor(tracker.isLifted ? .orange : .green)
@@ -218,10 +241,6 @@ struct ContentView: View {
                         Slider(value: $tracker.sensitivity, in: 0.5...6.0)
                     }
                     .padding(.horizontal)
-
-                    Text("Palm Rest Zone (Touches Ignored)")
-                        .font(.caption2)
-                        .foregroundColor(.gray.opacity(0.7))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.white.opacity(0.05))
