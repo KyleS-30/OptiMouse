@@ -1,0 +1,16 @@
+name: OptiMouse
+options:
+  bundleIdPrefix: com.kyle.optimouse
+targets:
+  OptiMouse:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources
+    info:
+      path: Info.plist
+      properties:
+        UILaunchScreen: {}
+        NSCameraUsageDescription: "Tracks desk surface movement to control your computer cursor."
+        NSLocalNetworkUsageDescription: "Sends mouse movements over Wi-Fi to your computer."
