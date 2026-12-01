@@ -1,0 +1,40 @@
+name: Build OptiMouse IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build Unsigned App
+        run: |
+          xcodebuild -project OptiMouse.xcodeproj \
+            -scheme OptiMouse \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/OptiMouse.app Payload/
+          zip -r OptiMouse.ipa Payload
+
+      - name: Upload OptiMouse.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: OptiMouse-IPA
+          path: OptiMouse.ipa
