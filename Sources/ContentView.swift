@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import CoreVideo
 import Vision
 import Network
 import CoreMotion
@@ -30,8 +31,8 @@ struct ContentView: View {
                 }
 
                 Toggle("Rear Flashlight", isOn: $flashlightEnabled)
-                    .onChange(of: flashlightEnabled) { newValue in
-                        tracker.setTorchEnabled(newValue)
+                    .onChange(of: flashlightEnabled) {
+                        tracker.setTorchEnabled(flashlightEnabled)
                     }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -44,8 +45,8 @@ struct ContentView: View {
                     .font(.subheadline)
 
                     Slider(value: $sensitivity, in: 0.5...4.0, step: 0.05)
-                        .onChange(of: sensitivity) { newValue in
-                            tracker.sensitivity = newValue
+                        .onChange(of: sensitivity) {
+                            tracker.sensitivity = sensitivity
                         }
                 }
             }
