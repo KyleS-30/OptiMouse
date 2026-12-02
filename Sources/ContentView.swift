@@ -8,13 +8,14 @@ struct ContentView: View {
     @StateObject private var tracker = MouseTracker()
     @State private var ipAddress: String = "172.20.10.2"
     @State private var sensitivity: Double = 1.5
+    @State private var flashlightEnabled: Bool = true
 
     var body: some View {
         VStack(spacing: 16) {
             Text("OptiMouse")
                 .font(.title2.bold())
 
-            // Target IP Input & Speed Slider
+            // Target IP Input, Flashlight Toggle & Speed Slider
             VStack(spacing: 10) {
                 HStack(spacing: 8) {
                     TextField("PC IPv4 Address", text: $ipAddress)
@@ -27,6 +28,11 @@ struct ContentView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.blue)
                 }
+
+                Toggle("Rear Flashlight", isOn: $flashlightEnabled)
+                    .onChange(of: flashlightEnabled) { newValue in
+                        tracker.setTorchEnabled(newValue)
+                    }
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -74,6 +80,7 @@ struct ContentView: View {
         .padding(.top, 12)
         .onAppear {
             tracker.sensitivity = sensitivity
+            tracker.setTorchEnabled(flashlightEnabled)
             tracker.start(host: ipAddress, port: 5005)
         }
         .onDisappear {
@@ -98,6 +105,7 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private var previousPixelBuffer: CVPixelBuffer?
     private var isLifted: Bool = false
     private var isConnected: Bool = false
+    private var isTorchEnabled: Bool = true
     private var activeTarget: String = ""
 
     // Smoothing & sub-pixel accumulators for fluid CAD motion
@@ -117,7 +125,13 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         if captureSession.isRunning {
             captureSession.stopRunning()
         }
+        applyTorch(on: false)
         connection?.cancel()
+    }
+
+    func setTorchEnabled(_ enabled: Bool) {
+        isTorchEnabled = enabled
+        applyTorch(on: enabled && captureSession.isRunning)
     }
 
     func connect(host: String, port: UInt16) {
@@ -194,7 +208,12 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private func setupCamera() {
         guard captureSession.inputs.isEmpty else {
             if !captureSession.isRunning {
-                videoQueue.async { self.captureSession.startRunning() }
+                videoQueue.async {
+                    self.captureSession.startRunning()
+                    DispatchQueue.main.async {
+                        self.applyTorch(on: self.isTorchEnabled)
+                    }
+                }
             }
             return
         }
@@ -237,6 +256,22 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
         videoQueue.async {
             self.captureSession.startRunning()
+            DispatchQueue.main.async {
+                self.applyTorch(on: self.isTorchEnabled)
+            }
+        }
+    }
+
+    private func applyTorch(on: Bool) {
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+              device.hasTorch else { return }
+        if (try? device.lockForConfiguration()) != nil {
+            if on {
+                try? device.setTorchModeOn(level: 0.15)
+            } else {
+                device.torchMode = .off
+            }
+            device.unlockForConfiguration()
         }
     }
 
