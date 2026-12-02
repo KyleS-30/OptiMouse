@@ -1,108 +1,167 @@
 import SwiftUI
 import AVFoundation
-import CoreMotion
 import Vision
 import Network
+import CoreMotion
 
-@main
-struct OptiMouseApp: App {
-    var body: some Scene {
-        WindowGroup {
-            ContentView()
-                .preferredColorScheme(.dark)
+struct ContentView: View {
+    @StateObject private var tracker = MouseTracker()
+    @State private var ipAddress: String = "172.20.10.2"
+    @State private var sensitivity: Double = 1.5
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Text("OptiMouse")
+                .font(.title2.bold())
+
+            // Target IP Input & Speed Slider
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    TextField("PC IPv4 Address", text: $ipAddress)
+                        .textFieldStyle(.roundedBorder)
+                        .keyboardType(.decimalPad)
+
+                    Button("Use IP") {
+                        tracker.connect(host: ipAddress, port: 5005)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Speed")
+                        Spacer()
+                        Text(String(format: "%.2fx", sensitivity))
+                            .monospacedDigit()
+                    }
+                    .font(.subheadline)
+
+                    Slider(value: $sensitivity, in: 0.5...4.0, step: 0.05)
+                        .onChange(of: sensitivity) { newValue in
+                            tracker.sensitivity = newValue
+                        }
+                }
+            }
+            .padding(.horizontal)
+
+            // Mouse Click Buttons
+            HStack(spacing: 14) {
+                Button(action: { tracker.sendPacket("CLICK:LEFT") }) {
+                    Text("LEFT CLICK")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.blue.opacity(0.2))
+                        .cornerRadius(14)
+                }
+
+                Button(action: { tracker.sendPacket("CLICK:RIGHT") }) {
+                    Text("RIGHT CLICK")
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.orange.opacity(0.2))
+                        .cornerRadius(14)
+                }
+            }
+            .padding(.horizontal)
+
+            // Status Bar
+            Text(tracker.statusText)
+                .font(.footnote.bold())
+                .foregroundColor(tracker.statusColor)
+                .padding(.bottom, 8)
+        }
+        .padding(.top, 12)
+        .onAppear {
+            tracker.sensitivity = sensitivity
+            tracker.start(host: ipAddress, port: 5005)
+        }
+        .onDisappear {
+            tracker.stop()
         }
     }
 }
 
 final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
-    @Published var isConnected = false
-    @Published var isLifted = false
-    @Published var sensitivity: Double = 2.5
-    @Published var targetIP: String = "10.140.93.70"
-    @Published var useUSBMode: Bool = false
     @Published var statusText: String = "Starting..."
+    @Published var statusColor: Color = .yellow
 
-    private let port: UInt16 = 5005
-    private var connection: NWConnection?
+    var sensitivity: Double = 1.5
+
     private let captureSession = AVCaptureSession()
     private let videoQueue = DispatchQueue(label: "optimouse.video.queue")
-    private var previousPixelBuffer: CVPixelBuffer?
+    private let networkQueue = DispatchQueue(label: "optimouse.network.queue")
     private let motionManager = CMMotionManager()
+    private let sequenceHandler = VNSequenceRequestHandler()
 
-    override init() {
-        super.init()
-        applyConnectionSettings()
+    private var connection: NWConnection?
+    private var previousPixelBuffer: CVPixelBuffer?
+    private var isLifted: Bool = false
+    private var isConnected: Bool = false
+    private var activeTarget: String = ""
+
+    // Smoothing & sub-pixel accumulators for fluid CAD motion
+    private var smoothX: Double = 0
+    private var smoothY: Double = 0
+    private var accumX: Double = 0
+    private var accumY: Double = 0
+
+    func start(host: String, port: UInt16) {
         setupMotion()
         setupCamera()
+        connect(host: host, port: port)
     }
 
-    func selectCustomIP() {
-        useUSBMode = false
-        applyConnectionSettings()
-    }
-
-    func selectUSBHardwire() {
-        useUSBMode = true
-        applyConnectionSettings()
-    }
-
-    func applyConnectionSettings() {
-        connection?.cancel()
-
-        let activeHostString: String
-        if useUSBMode {
-            activeHostString = "127.0.0.1"
-        } else {
-            let cleaned = targetIP.trimmingCharacters(in: .whitespacesAndNewlines)
-            activeHostString = cleaned.isEmpty ? "10.140.93.70" : cleaned
+    func stop() {
+        motionManager.stopDeviceMotionUpdates()
+        if captureSession.isRunning {
+            captureSession.stopRunning()
         }
+        connection?.cancel()
+    }
 
-        let host = NWEndpoint.Host(activeHostString)
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
-            DispatchQueue.main.async {
-                self.isConnected = false
-                self.statusText = "Invalid port"
-            }
+    func connect(host: String, port: UInt16) {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty, let nwPort = NWEndpoint.Port(rawValue: port) else {
+            updateStatus("Invalid IP or Port", color: .red)
             return
         }
 
-        DispatchQueue.main.async {
-            self.isConnected = false
-            self.statusText = self.useUSBMode
-                ? "USB-C -> 127.0.0.1:\(self.port)"
-                : "IP -> \(activeHostString):\(self.port)"
-        }
+        connection?.cancel()
+        isConnected = false
+        activeTarget = "\(trimmedHost):\(port) (IP-UDP)"
+        updateStatus("Waiting (\(activeTarget))", color: .yellow)
 
-        let conn = NWConnection(host: host, port: nwPort, using: .udp)
-        conn.stateUpdateHandler = { [weak self] state in
+        let nwHost = NWEndpoint.Host(trimmedHost)
+        let newConnection = NWConnection(host: nwHost, port: nwPort, using: .udp)
+
+        newConnection.stateUpdateHandler = { [weak self] state in
             guard let self = self else { return }
-            DispatchQueue.main.async {
-                switch state {
-                case .ready:
-                    self.isConnected = true
-                    self.statusText = self.useUSBMode
-                        ? "Connected (USB-C 127.0.0.1:\(self.port))"
-                        : "Connected (\(activeHostString):\(self.port))"
-                case .waiting:
-                    self.isConnected = false
-                    self.statusText = self.useUSBMode
-                        ? "Waiting for USB tunnel..."
-                        : "Waiting (\(activeHostString):\(self.port))"
-                case .failed(let error):
-                    self.isConnected = false
-                    self.statusText = "Error: \(error.localizedDescription)"
-                default:
-                    break
+            switch state {
+            case .ready:
+                self.isConnected = true
+                if !self.isLifted {
+                    self.updateStatus("Connected (\(self.activeTarget))", color: .green)
                 }
+            case .waiting(let error):
+                self.isConnected = false
+                self.updateStatus("Waiting: \(error.localizedDescription)", color: .yellow)
+            case .failed(let error):
+                self.isConnected = false
+                self.updateStatus("Failed: \(error.localizedDescription)", color: .red)
+            default:
+                break
             }
         }
-        conn.start(queue: .global(qos: .userInteractive))
-        self.connection = conn
+
+        connection = newConnection
+        newConnection.start(queue: networkQueue)
     }
 
     func sendPacket(_ message: String) {
-        guard let data = message.data(using: .utf8) else { return }
-        connection?.send(content: data, completion: .contentProcessed { _ in })
+        guard let connection = connection, isConnected else { return }
+        let payload = (message + "\n").data(using: .utf8) ?? Data()
+        connection.send(content: payload, completion: .contentProcessed { _ in })
     }
 
     private func setupMotion() {
@@ -110,194 +169,129 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         motionManager.deviceMotionUpdateInterval = 1.0 / 60.0
         motionManager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
             guard let self = self, let m = motion else { return }
-            let totalG = sqrt(
-                pow(m.gravity.x + m.userAcceleration.x, 2) +
-                pow(m.gravity.y + m.userAcceleration.y, 2) +
-                pow(m.gravity.z + m.userAcceleration.z, 2)
-            )
-            let liftedNow = abs(totalG - 1.0) > 0.35 || m.gravity.z > -0.75
-            if self.isLifted != liftedNow {
+            let g = m.gravity
+            let totalG = sqrt(g.x * g.x + g.y * g.y + g.z * g.z)
+
+            // Tuned so sliding at 1/4"-1/2" clearance doesn't false-trigger lift pause
+            let liftedNow = abs(totalG - 1.0) > 0.50 || g.z > -0.65
+
+            if liftedNow != self.isLifted {
                 self.isLifted = liftedNow
+                if liftedNow {
+                    self.smoothX = 0
+                    self.smoothY = 0
+                    self.accumX = 0
+                    self.accumY = 0
+                    self.previousPixelBuffer = nil
+                    self.updateStatus("PAUSED (PHONE LIFTED)", color: .orange)
+                } else if self.isConnected {
+                    self.updateStatus("Connected (\(self.activeTarget))", color: .green)
+                }
             }
         }
     }
 
     private func setupCamera() {
-        videoQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.captureSession.beginConfiguration()
-            self.captureSession.sessionPreset = .vga640x480
-
-            let device = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back)
-                ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-
-            guard let camera = device,
-                  let input = try? AVCaptureDeviceInput(device: camera),
-                  self.captureSession.canAddInput(input) else {
-                DispatchQueue.main.async { self.statusText = "Camera unavailable" }
-                return
+        guard captureSession.inputs.isEmpty else {
+            if !captureSession.isRunning {
+                videoQueue.async { self.captureSession.startRunning() }
             }
+            return
+        }
 
-            self.captureSession.addInput(input)
+        captureSession.beginConfiguration()
+        captureSession.sessionPreset = .vga640x480
 
-            try? camera.lockForConfiguration()
-            if camera.isFocusModeSupported(.locked) {
-                camera.setFocusModeLocked(lensPosition: 0.0, completionHandler: nil)
+        guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+              let input = try? AVCaptureDeviceInput(device: camera),
+              captureSession.canAddInput(input) else {
+            captureSession.commitConfiguration()
+            updateStatus("Camera Unavailable", color: .red)
+            return
+        }
+
+        captureSession.addInput(input)
+
+        if (try? camera.lockForConfiguration()) != nil {
+            if camera.isFocusModeSupported(.continuousAutoFocus) {
+                camera.focusMode = .continuousAutoFocus
             }
-            if camera.hasTorch {
-                try? camera.setTorchModeOn(level: 0.08)
+            if camera.isExposureModeSupported(.continuousAutoExposure) {
+                camera.exposureMode = .continuousAutoExposure
             }
             camera.unlockForConfiguration()
+        }
 
-            let output = AVCaptureVideoDataOutput()
-            output.alwaysDiscardsLateVideoFrames = true
-            output.setSampleBufferDelegate(self, queue: self.videoQueue)
-            if self.captureSession.canAddOutput(output) {
-                self.captureSession.addOutput(output)
-            }
+        let output = AVCaptureVideoDataOutput()
+        output.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelBufferPixelFormatType_32BGRA
+        ]
+        output.alwaysDiscardsLateVideoFrames = true
+        output.setSampleBufferDelegate(self, queue: videoQueue)
 
-            self.captureSession.commitConfiguration()
+        if captureSession.canAddOutput(output) {
+            captureSession.addOutput(output)
+        }
+
+        captureSession.commitConfiguration()
+
+        videoQueue.async {
             self.captureSession.startRunning()
         }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard let currentBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        defer { previousPixelBuffer = currentBuffer }
-        guard let prevBuffer = previousPixelBuffer, !isLifted else { return }
+        guard isConnected, !isLifted,
+              let currentBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            previousPixelBuffer = nil
+            return
+        }
+
+        guard let prevBuffer = previousPixelBuffer else {
+            previousPixelBuffer = currentBuffer
+            return
+        }
 
         let request = VNTranslationalImageRegistrationRequest(targetedCVPixelBuffer: currentBuffer)
-        let handler = VNImageRequestHandler(cvPixelBuffer: prevBuffer, options: [:])
-        try? handler.perform([request])
+        do {
+            try sequenceHandler.perform([request], on: prevBuffer)
+            previousPixelBuffer = currentBuffer
 
-        if let observation = request.results?.first as? VNImageTranslationAlignmentObservation {
-            let tx = Double(observation.alignmentTransform.tx)
-            let ty = Double(observation.alignmentTransform.ty)
-            if abs(tx) > 0.3 || abs(ty) > 0.3 {
-                let dx = Int((-tx * sensitivity).rounded())
-                let dy = Int((ty * sensitivity).rounded())
-                if dx != 0 || dy != 0 {
-                    sendPacket("MOVE:\(dx),\(dy)")
-                }
+            guard let observation = request.results?.first as? VNImageTranslationAlignmentObservation else {
+                return
             }
+
+            let rawX = -Double(observation.alignmentTransform.ty)
+            let rawY = -Double(observation.alignmentTransform.tx)
+
+            let alpha = 0.35
+            smoothX = alpha * rawX + (1.0 - alpha) * smoothX
+            smoothY = alpha * rawY + (1.0 - alpha) * smoothY
+
+            let deadzone = 0.15
+            let filteredX = abs(smoothX) < deadzone ? 0 : smoothX
+            let filteredY = abs(smoothY) < deadzone ? 0 : smoothY
+
+            accumX += filteredX * sensitivity
+            accumY += filteredY * sensitivity
+
+            let dx = Int(accumX.rounded(.towardZero))
+            let dy = Int(accumY.rounded(.towardZero))
+
+            if dx != 0 || dy != 0 {
+                accumX -= Double(dx)
+                accumY -= Double(dy)
+                sendPacket("MOVE:\(dx),\(dy)")
+            }
+        } catch {
+            previousPixelBuffer = currentBuffer
         }
     }
-}
 
-struct ContentView: View {
-    @StateObject private var tracker = MouseTracker()
-    @State private var lastScrollY: CGFloat? = nil
-    private let haptic = UIImpactFeedbackGenerator(style: .light)
-
-    var body: some View {
-        GeometryReader { geo in
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Button(action: {
-                        haptic.impactOccurred()
-                        tracker.sendPacket("CLICK:LEFT")
-                    }) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 18)
-                                .fill(Color.blue.opacity(0.18))
-                                .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.blue, lineWidth: 2))
-                            Text("LEFT CLICK")
-                                .font(.headline)
-                                .foregroundColor(.white)
-                        }
-                    }
-
-                    RoundedRectangle(cornerRadius: 14)
-                        .fill(Color.purple.opacity(0.22))
-                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.purple, lineWidth: 2))
-                        .overlay(
-                            VStack(spacing: 6) {
-                                Image(systemName: "arrow.up.arrow.down")
-                                Text("SCROLL")
-                                    .font(.caption2.bold())
-                            }
-                            .foregroundColor(.white)
-                        )
-                        .frame(width: geo.size.width * 0.18)
-                        .gesture(
-                            DragGesture(minimumDistance: 2)
-                                .onChanged { value in
-                                    let currentY = value.location.y
-                                    if let prevY = lastScrollY {
-                                        let delta = Int((prevY - currentY) * 1.5)
-                                        if abs(delta) >= 2 {
-                                            haptic.impactOccurred(intensity: 0.5)
-                                            tracker.sendPacket("SCROLL:\(delta)")
-                                            lastScrollY = currentY
-                                        }
-                                    } else {
-                                        lastScrollY = currentY
-                                    }
-                                }
-                                .onEnded { _ in lastScrollY = nil }
-                        )
-
-                    Button(action: {
-                        haptic.impactOccurred()
-                        tracker.sendPacket("CLICK:RIGHT")
-                    }) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 18)
-                                .fill(Color.teal.opacity(0.18))
-                                .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.teal, lineWidth: 2))
-                            Text("RIGHT CLICK")
-                                .font(.headline)
-                                .foregroundColor(.white)
-                        }
-                    }
-                }
-                .frame(height: geo.size.height * 0.52)
-
-                VStack(spacing: 8) {
-                    HStack(spacing: 6) {
-                        Text("PC IP:")
-                            .font(.caption.bold())
-                            .foregroundColor(.gray)
-
-                        TextField("10.140.93.70", text: $tracker.targetIP)
-                            .textFieldStyle(.roundedBorder)
-                            .keyboardType(.decimalPad)
-                            .font(.footnote.monospaced())
-                            .disabled(tracker.useUSBMode)
-
-                        Button("Use IP") {
-                            tracker.selectCustomIP()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .font(.caption.bold())
-
-                        Button(tracker.useUSBMode ? "USB Active" : "USB-C") {
-                            tracker.selectUSBHardwire()
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(tracker.useUSBMode ? .green : .gray)
-                        .font(.caption.bold())
-                    }
-                    .padding(.horizontal)
-
-                    Text(tracker.isLifted ? "PAUSED (PHONE LIFTED)" : tracker.statusText)
-                        .font(.footnote.monospaced())
-                        .foregroundColor(tracker.isLifted ? .orange : (tracker.isConnected ? .green : .yellow))
-
-                    HStack {
-                        Text("Speed")
-                            .font(.caption)
-                            .foregroundColor(.gray)
-                        Slider(value: $tracker.sensitivity, in: 0.5...6.0)
-                    }
-                    .padding(.horizontal)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.white.opacity(0.05))
-                .cornerRadius(18)
-            }
-            .padding(10)
-            .background(Color.black.ignoresSafeArea())
+    private func updateStatus(_ text: String, color: Color) {
+        DispatchQueue.main.async {
+            self.statusText = text
+            self.statusColor = color
         }
     }
 }
