@@ -8,7 +8,7 @@ import CoreMotion
 struct ContentView: View {
     @StateObject private var tracker = MouseTracker()
     @State private var ipAddress: String = "172.20.10.2"
-    @State private var sensitivity: Double = 1.5
+    @State private var sensitivity: Double = 1.25
     @State private var flashlightEnabled: Bool = true
 
     var body: some View {
@@ -16,7 +16,6 @@ struct ContentView: View {
             Text("OptiMouse")
                 .font(.title2.bold())
 
-            // Target IP Input, Flashlight Toggle & Speed Slider
             VStack(spacing: 10) {
                 HStack(spacing: 8) {
                     TextField("PC IPv4 Address", text: $ipAddress)
@@ -44,7 +43,7 @@ struct ContentView: View {
                     }
                     .font(.subheadline)
 
-                    Slider(value: $sensitivity, in: 0.5...4.0, step: 0.05)
+                    Slider(value: $sensitivity, in: 0.5...3.5, step: 0.05)
                         .onChange(of: sensitivity) {
                             tracker.sensitivity = sensitivity
                         }
@@ -52,7 +51,6 @@ struct ContentView: View {
             }
             .padding(.horizontal)
 
-            // Mouse Click Buttons
             HStack(spacing: 14) {
                 Button(action: { tracker.sendPacket("CLICK:LEFT") }) {
                     Text("LEFT CLICK")
@@ -72,7 +70,6 @@ struct ContentView: View {
             }
             .padding(.horizontal)
 
-            // Status Bar
             Text(tracker.statusText)
                 .font(.footnote.bold())
                 .foregroundColor(tracker.statusColor)
@@ -94,7 +91,7 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     @Published var statusText: String = "Starting..."
     @Published var statusColor: Color = .yellow
 
-    var sensitivity: Double = 1.5
+    var sensitivity: Double = 1.25
 
     private let captureSession = AVCaptureSession()
     private let videoQueue = DispatchQueue(label: "optimouse.video.queue")
@@ -109,7 +106,6 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private var isTorchEnabled: Bool = true
     private var activeTarget: String = ""
 
-    // Smoothing & sub-pixel accumulators for fluid CAD motion
     private var smoothX: Double = 0
     private var smoothY: Double = 0
     private var accumX: Double = 0
@@ -187,8 +183,8 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             let g = m.gravity
             let totalG = sqrt(g.x * g.x + g.y * g.y + g.z * g.z)
 
-            // Tuned so sliding at 1/4"-1/2" clearance doesn't false-trigger lift pause
-            let liftedNow = abs(totalG - 1.0) > 0.50 || g.z > -0.65
+            // Forgiving threshold so normal desk sliding does not trigger false lift pauses
+            let liftedNow = abs(totalG - 1.0) > 0.75 || g.z > -0.45
 
             if liftedNow != self.isLifted {
                 self.isLifted = liftedNow
@@ -300,11 +296,12 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             let rawX = -Double(observation.alignmentTransform.ty)
             let rawY = -Double(observation.alignmentTransform.tx)
 
-            let alpha = 0.35
+            // Calmer low-pass filter and wider deadzone to reduce twitchiness
+            let alpha = 0.25
             smoothX = alpha * rawX + (1.0 - alpha) * smoothX
             smoothY = alpha * rawY + (1.0 - alpha) * smoothY
 
-            let deadzone = 0.15
+            let deadzone = 0.25
             let filteredX = abs(smoothX) < deadzone ? 0 : smoothX
             let filteredY = abs(smoothY) < deadzone ? 0 : smoothY
 
