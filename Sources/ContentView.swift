@@ -18,9 +18,10 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     @Published var isConnected = false
     @Published var isLifted = false
     @Published var sensitivity: Double = 2.5
-    @Published var statusText = "Connecting to USB-C..."
+    @Published var targetIP: String = "10.140.93.70"
+    @Published var useUSBMode: Bool = false
+    @Published var statusText: String = "Starting..."
 
-    private let usbHost = "127.0.0.1"
     private let port: UInt16 = 5005
     private var connection: NWConnection?
     private let captureSession = AVCaptureSession()
@@ -30,33 +31,66 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     override init() {
         super.init()
-        setupTCP()
+        applyConnectionSettings()
         setupMotion()
         setupCamera()
     }
 
-    func reconnectUSB() {
-        connection?.cancel()
-        DispatchQueue.main.async {
-            self.isConnected = false
-            self.statusText = "Reconnecting USB-C..."
-        }
-        setupTCP()
+    func selectCustomIP() {
+        useUSBMode = false
+        applyConnectionSettings()
     }
 
-    private func setupTCP() {
-        let host = NWEndpoint.Host(usbHost)
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
-        let conn = NWConnection(host: host, port: nwPort, using: .tcp)
+    func selectUSBHardwire() {
+        useUSBMode = true
+        applyConnectionSettings()
+    }
+
+    func applyConnectionSettings() {
+        connection?.cancel()
+
+        let activeHostString: String
+        if useUSBMode {
+            activeHostString = "127.0.0.1"
+        } else {
+            let cleaned = targetIP.trimmingCharacters(in: .whitespacesAndNewlines)
+            activeHostString = cleaned.isEmpty ? "10.140.93.70" : cleaned
+        }
+
+        let host = NWEndpoint.Host(activeHostString)
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            DispatchQueue.main.async {
+                self.isConnected = false
+                self.statusText = "Invalid port"
+            }
+            return
+        }
+
+        DispatchQueue.main.async {
+            self.isConnected = false
+            self.statusText = self.useUSBMode
+                ? "USB-C -> 127.0.0.1:\(self.port)"
+                : "IP -> \(activeHostString):\(self.port)"
+        }
+
+        let conn = NWConnection(host: host, port: nwPort, using: .udp)
         conn.stateUpdateHandler = { [weak self] state in
+            guard let self = self else { return }
             DispatchQueue.main.async {
                 switch state {
                 case .ready:
-                    self?.isConnected = true
-                    self?.statusText = "USB-C Cord Connected!"
-                case .waiting(_), .failed(_):
-                    self?.isConnected = false
-                    self?.statusText = "Waiting for USB-C bridge..."
+                    self.isConnected = true
+                    self.statusText = self.useUSBMode
+                        ? "Connected (USB-C 127.0.0.1:\(self.port))"
+                        : "Connected (\(activeHostString):\(self.port))"
+                case .waiting:
+                    self.isConnected = false
+                    self.statusText = self.useUSBMode
+                        ? "Waiting for USB tunnel..."
+                        : "Waiting (\(activeHostString):\(self.port))"
+                case .failed(let error):
+                    self.isConnected = false
+                    self.statusText = "Error: \(error.localizedDescription)"
                 default:
                     break
                 }
@@ -67,7 +101,7 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
 
     func sendPacket(_ message: String) {
-        guard isConnected, let data = (message + "\n").data(using: .utf8) else { return }
+        guard let data = message.data(using: .utf8) else { return }
         connection?.send(content: data, completion: .contentProcessed { _ in })
     }
 
@@ -217,21 +251,38 @@ struct ContentView: View {
                         }
                     }
                 }
-                .frame(height: geo.size.height * 0.58)
+                .frame(height: geo.size.height * 0.52)
 
-                VStack(spacing: 10) {
-                    HStack {
-                        Text(tracker.isLifted ? "PAUSED (PHONE LIFTED)" : tracker.statusText)
+                VStack(spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("PC IP:")
+                            .font(.caption.bold())
+                            .foregroundColor(.gray)
+
+                        TextField("10.140.93.70", text: $tracker.targetIP)
+                            .textFieldStyle(.roundedBorder)
+                            .keyboardType(.decimalPad)
                             .font(.footnote.monospaced())
-                            .foregroundColor(tracker.isLifted ? .orange : (tracker.isConnected ? .green : .yellow))
-                        Spacer()
-                        Button("Reconnect") {
-                            tracker.reconnectUSB()
+                            .disabled(tracker.useUSBMode)
+
+                        Button("Use IP") {
+                            tracker.selectCustomIP()
                         }
                         .buttonStyle(.borderedProminent)
                         .font(.caption.bold())
+
+                        Button(tracker.useUSBMode ? "USB Active" : "USB-C") {
+                            tracker.selectUSBHardwire()
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(tracker.useUSBMode ? .green : .gray)
+                        .font(.caption.bold())
                     }
                     .padding(.horizontal)
+
+                    Text(tracker.isLifted ? "PAUSED (PHONE LIFTED)" : tracker.statusText)
+                        .font(.footnote.monospaced())
+                        .foregroundColor(tracker.isLifted ? .orange : (tracker.isConnected ? .green : .yellow))
 
                     HStack {
                         Text("Speed")
@@ -240,10 +291,6 @@ struct ContentView: View {
                         Slider(value: $tracker.sensitivity, in: 0.5...6.0)
                     }
                     .padding(.horizontal)
-
-                    Text("USB-C Cord Mode • Palm Rest Zone")
-                        .font(.caption2)
-                        .foregroundColor(.gray.opacity(0.7))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.white.opacity(0.05))
