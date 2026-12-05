@@ -4,37 +4,85 @@ import CoreVideo
 import Vision
 import Network
 import CoreMotion
+import UIKit
 
 struct ContentView: View {
     @StateObject private var tracker = MouseTracker()
-    @State private var ipAddress: String = "172.20.10.2"
-    @State private var sensitivity: Double = 1.25
+    @AppStorage("savedIP") private var ipAddress: String = "172.20.10.2"
+    @AppStorage("savedSensitivity") private var sensitivity: Double = 1.25
     @State private var flashlightEnabled: Bool = true
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 12) {
             Text("OptiMouse")
                 .font(.title2.bold())
 
-            VStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    TextField("PC IPv4 Address", text: $ipAddress)
-                        .textFieldStyle(.roundedBorder)
-                        .keyboardType(.decimalPad)
+            // IP & Connect
+            HStack(spacing: 8) {
+                TextField("PC IPv4 Address", text: $ipAddress)
+                    .textFieldStyle(.roundedBorder)
+                    .keyboardType(.decimalPad)
 
-                    Button("Use IP") {
-                        tracker.connect(host: ipAddress, port: 5005)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.blue)
+                Button("Connect") {
+                    tracker.connect(host: ipAddress, port: 5005)
                 }
+                .buttonStyle(.borderedProminent)
+                .tint(.blue)
+            }
+            .padding(.horizontal)
 
-                Toggle("Rear Flashlight", isOn: $flashlightEnabled)
+            // Live Camera + Tracking Point Visualizer
+            ZStack {
+                CameraPreviewView(session: tracker.captureSession)
+                    .frame(height: 190)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(tracker.isLifted ? Color.orange : Color.cyan, lineWidth: 2)
+                    )
+
+                // Center Crosshair (Zero Reference)
+                Circle()
+                    .stroke(Color.cyan.opacity(0.8), lineWidth: 1.5)
+                    .frame(width: 36, height: 36)
+
+                // Live Tracking Dot (Moves with detected delta)
+                Circle()
+                    .fill(tracker.isLifted ? Color.orange : Color.green)
+                    .frame(width: 14, height: 14)
+                    .offset(
+                        x: CGFloat(max(-75, min(75, tracker.visualOffsetX * 8))),
+                        y: CGFloat(max(-75, min(75, tracker.visualOffsetY * 8)))
+                    )
+                    .animation(.linear(duration: 0.05), value: tracker.visualOffsetX)
+
+                // Telemetry Badge
+                VStack {
+                    Spacer()
+                    HStack {
+                        Text(String(format: "dX: %.1f  dY: %.1f", tracker.visualOffsetX, tracker.visualOffsetY))
+                        Spacer()
+                        Text("FPS: \(tracker.fps)")
+                    }
+                    .font(.caption.monospacedDigit().bold())
+                    .padding(6)
+                    .background(Color.black.opacity(0.65))
+                    .foregroundColor(.white)
+                    .cornerRadius(8)
+                    .padding(8)
+                }
+            }
+            .frame(height: 190)
+            .padding(.horizontal)
+
+            // Controls: Flashlight & Speed
+            VStack(spacing: 8) {
+                Toggle("Rear Flashlight (Low Heat)", isOn: $flashlightEnabled)
                     .onChange(of: flashlightEnabled) {
                         tracker.setTorchEnabled(flashlightEnabled)
                     }
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 2) {
                     HStack {
                         Text("Speed")
                         Spacer()
@@ -51,6 +99,7 @@ struct ContentView: View {
             }
             .padding(.horizontal)
 
+            // Mouse Click Buttons
             HStack(spacing: 14) {
                 Button(action: { tracker.sendPacket("CLICK:LEFT") }) {
                     Text("LEFT CLICK")
@@ -70,38 +119,64 @@ struct ContentView: View {
             }
             .padding(.horizontal)
 
+            // Status Bar
             Text(tracker.statusText)
                 .font(.footnote.bold())
                 .foregroundColor(tracker.statusColor)
-                .padding(.bottom, 8)
+                .padding(.bottom, 6)
         }
-        .padding(.top, 12)
+        .padding(.top, 10)
         .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true // Prevents screen sleep & disconnect
             tracker.sensitivity = sensitivity
             tracker.setTorchEnabled(flashlightEnabled)
             tracker.start(host: ipAddress, port: 5005)
         }
         .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
             tracker.stop()
         }
     }
 }
 
+// UIKit wrapper to display live AVCaptureSession on screen
+struct CameraPreviewView: UIViewRepresentable {
+    let session: AVCaptureSession
+
+    func makeUIView(context: Context) -> VideoPreviewUIView {
+        let view = VideoPreviewUIView()
+        view.videoPreviewLayer.session = session
+        view.videoPreviewLayer.videoGravity = .resizeAspectFill
+        return view
+    }
+
+    func updateUIView(_ uiView: VideoPreviewUIView, context: Context) {}
+}
+
+final class VideoPreviewUIView: UIView {
+    override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+    var videoPreviewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+}
+
 final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @Published var statusText: String = "Starting..."
     @Published var statusColor: Color = .yellow
+    @Published var visualOffsetX: Double = 0
+    @Published var visualOffsetY: Double = 0
+    @Published var isLifted: Bool = false
+    @Published var fps: Int = 0
 
     var sensitivity: Double = 1.25
+    let captureSession = AVCaptureSession()
 
-    private let captureSession = AVCaptureSession()
     private let videoQueue = DispatchQueue(label: "optimouse.video.queue")
     private let networkQueue = DispatchQueue(label: "optimouse.network.queue")
     private let motionManager = CMMotionManager()
     private let sequenceHandler = VNSequenceRequestHandler()
 
     private var connection: NWConnection?
+    private var heartbeatTimer: Timer?
     private var previousPixelBuffer: CVPixelBuffer?
-    private var isLifted: Bool = false
     private var isConnected: Bool = false
     private var isTorchEnabled: Bool = true
     private var activeTarget: String = ""
@@ -111,19 +186,33 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private var accumX: Double = 0
     private var accumY: Double = 0
 
+    private var frameCount: Int = 0
+    private var lastFpsTime: Date = Date()
+
     func start(host: String, port: UInt16) {
         setupMotion()
         setupCamera()
         connect(host: host, port: port)
+        startHeartbeat()
     }
 
     func stop() {
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
         motionManager.stopDeviceMotionUpdates()
         if captureSession.isRunning {
             captureSession.stopRunning()
         }
         applyTorch(on: false)
         connection?.cancel()
+    }
+
+    // Keeps Wi-Fi radio & UDP socket awake so it never drops after a few minutes
+    private func startHeartbeat() {
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.sendPacket("PING")
+        }
     }
 
     func setTorchEnabled(_ enabled: Bool) {
@@ -140,11 +229,10 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
         connection?.cancel()
         isConnected = false
-        activeTarget = "\(trimmedHost):\(port) (IP-UDP)"
-        updateStatus("Waiting (\(activeTarget))", color: .yellow)
+        activeTarget = "\(trimmedHost):\(port)"
+        updateStatus("Connecting (\(activeTarget))...", color: .yellow)
 
-        let nwHost = NWEndpoint.Host(trimmedHost)
-        let newConnection = NWConnection(host: nwHost, port: nwPort, using: .udp)
+        let newConnection = NWConnection(host: NWEndpoint.Host(trimmedHost), port: nwPort, using: .udp)
 
         newConnection.stateUpdateHandler = { [weak self] state in
             guard let self = self else { return }
@@ -182,8 +270,6 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             guard let self = self, let m = motion else { return }
             let g = m.gravity
             let totalG = sqrt(g.x * g.x + g.y * g.y + g.z * g.z)
-
-            // Forgiving threshold so normal desk sliding does not trigger false lift pauses
             let liftedNow = abs(totalG - 1.0) > 0.75 || g.z > -0.45
 
             if liftedNow != self.isLifted {
@@ -194,6 +280,7 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                     self.accumX = 0
                     self.accumY = 0
                     self.previousPixelBuffer = nil
+                    self.updateVisuals(x: 0, y: 0)
                     self.updateStatus("PAUSED (PHONE LIFTED)", color: .orange)
                 } else if self.isConnected {
                     self.updateStatus("Connected (\(self.activeTarget))", color: .green)
@@ -207,9 +294,7 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             if !captureSession.isRunning {
                 videoQueue.async {
                     self.captureSession.startRunning()
-                    DispatchQueue.main.async {
-                        self.applyTorch(on: self.isTorchEnabled)
-                    }
+                    DispatchQueue.main.async { self.applyTorch(on: self.isTorchEnabled) }
                 }
             }
             return
@@ -253,9 +338,7 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
         videoQueue.async {
             self.captureSession.startRunning()
-            DispatchQueue.main.async {
-                self.applyTorch(on: self.isTorchEnabled)
-            }
+            DispatchQueue.main.async { self.applyTorch(on: self.isTorchEnabled) }
         }
     }
 
@@ -264,7 +347,7 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
               device.hasTorch else { return }
         if (try? device.lockForConfiguration()) != nil {
             if on {
-                try? device.setTorchModeOn(level: 0.15)
+                try? device.setTorchModeOn(level: 0.08) // Lower level prevents overheating & glare
             } else {
                 device.torchMode = .off
             }
@@ -273,7 +356,17 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard isConnected, !isLifted,
+        // Calculate FPS
+        frameCount += 1
+        let now = Date()
+        if now.timeIntervalSince(lastFpsTime) >= 1.0 {
+            let currentFps = frameCount
+            frameCount = 0
+            lastFpsTime = now
+            DispatchQueue.main.async { self.fps = currentFps }
+        }
+
+        guard !isLifted,
               let currentBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             previousPixelBuffer = nil
             return
@@ -296,7 +389,6 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             let rawX = -Double(observation.alignmentTransform.ty)
             let rawY = -Double(observation.alignmentTransform.tx)
 
-            // Calmer low-pass filter and wider deadzone to reduce twitchiness
             let alpha = 0.25
             smoothX = alpha * rawX + (1.0 - alpha) * smoothX
             smoothY = alpha * rawY + (1.0 - alpha) * smoothY
@@ -304,6 +396,10 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             let deadzone = 0.25
             let filteredX = abs(smoothX) < deadzone ? 0 : smoothX
             let filteredY = abs(smoothY) < deadzone ? 0 : smoothY
+
+            updateVisuals(x: filteredX, y: filteredY)
+
+            guard isConnected else { return }
 
             accumX += filteredX * sensitivity
             accumY += filteredY * sensitivity
@@ -318,6 +414,13 @@ final class MouseTracker: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             }
         } catch {
             previousPixelBuffer = currentBuffer
+        }
+    }
+
+    private func updateVisuals(x: Double, y: Double) {
+        DispatchQueue.main.async {
+            self.visualOffsetX = x
+            self.visualOffsetY = y
         }
     }
 
